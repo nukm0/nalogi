@@ -1,0 +1,82 @@
+import {handlePayments} from '../lib/payments.js';
+import crypto from 'node:crypto';
+import pg from 'pg';
+import {createRemoteJWKSet,jwtVerify} from 'jose';
+import {charge} from '../lib/rules.js';
+const jwks=createRemoteJWKSet(new URL('https://oauth.telegram.org/.well-known/jwks.json'));
+let pool,ready;
+async function db(){
+ if(!process.env.DATABASE_URL) throw Object.assign(Error('Хранилище ещё не подключено'),{status:503});
+ pool ||= new pg.Pool({connectionString:process.env.DATABASE_URL,max:3});
+ ready ||= pool.query(`CREATE TABLE IF NOT EXISTS sellers(id uuid PRIMARY KEY, name text NOT NULL, telegram_id text UNIQUE NOT NULL, username text DEFAULT ''); CREATE TABLE IF NOT EXISTS rates(id uuid PRIMARY KEY,seller_id uuid REFERENCES sellers(id),name text NOT NULL,mode text NOT NULL,rate bigint NOT NULL); CREATE TABLE IF NOT EXISTS invoices(id uuid PRIMARY KEY,seller_id uuid REFERENCES sellers(id),number text NOT NULL,created_at timestamptz DEFAULT now(),total bigint NOT NULL,paid boolean DEFAULT false,items jsonb NOT NULL,file_name text,file_type text,file_data bytea,request_id text NOT NULL,UNIQUE(seller_id,request_id)); ALTER TABLE invoices ADD COLUMN IF NOT EXISTS creator_username text; ALTER TABLE invoices ADD COLUMN IF NOT EXISTS creator_id text; ALTER TABLE invoices ADD COLUMN IF NOT EXISTS paid_at timestamptz; CREATE TABLE IF NOT EXISTS expenses(id uuid PRIMARY KEY,seller_id uuid NOT NULL REFERENCES sellers(id),kind text NOT NULL CHECK(kind IN ('ad','tax','other')),amount bigint NOT NULL CHECK(amount>0),spent_on date NOT NULL,note text NOT NULL,creator_id text NOT NULL,request_id text NOT NULL,UNIQUE(seller_id,request_id)); CREATE TABLE IF NOT EXISTS payment_requests(id uuid PRIMARY KEY,invoice_id uuid UNIQUE NOT NULL REFERENCES invoices(id),seller_id uuid NOT NULL REFERENCES sellers(id),number text NOT NULL,name text NOT NULL,bank text NOT NULL,comment text NOT NULL,status text NOT NULL,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now()); CREATE TABLE IF NOT EXISTS payment_proofs(id uuid PRIMARY KEY,request_id uuid NOT NULL REFERENCES payment_requests(id),data bytea NOT NULL,type text NOT NULL,file_name text NOT NULL,status text NOT NULL,review_comment text,reviewer_id text,created_at timestamptz DEFAULT now(),reviewed_at timestamptz); CREATE TABLE IF NOT EXISTS notifications(id uuid PRIMARY KEY,recipient_id text NOT NULL,request_id uuid REFERENCES payment_requests(id),message text NOT NULL,proof_id uuid REFERENCES payment_proofs(id),seen boolean DEFAULT false,bot_sent boolean DEFAULT false,created_at timestamptz DEFAULT now());`);
+ await ready;return pool;
+}
+const sign=s=>crypto.createHmac('sha256',process.env.SESSION_SECRET).update(s).digest('base64url');
+function cookie(req,key){return (req.headers.cookie||'').split('; ').find(x=>x.startsWith(key+'='))?.slice(key.length+1)}
+function session(req){
+ const raw=cookie(req,'nalogi_session');if(!raw||!process.env.SESSION_SECRET)return null;
+ const [v,s]=raw.split('.');const expected=sign(v);if(!s||s.length!==expected.length||!crypto.timingSafeEqual(Buffer.from(s),Buffer.from(expected)))return null;
+ try{const u=JSON.parse(Buffer.from(v,'base64url'));return u.exp>Date.now()?u:null}catch{return null}
+}
+function fail(message,status=400){throw Object.assign(Error(message),{status})}
+function text(v,max=120){if(typeof v!=='string'||!v.trim()||v.length>max)fail('Проверьте заполнение полей');return v.trim()}
+function owner(u){return !!process.env.OWNER_TELEGRAM_ID&&u.id===process.env.OWNER_TELEGRAM_ID}
+function requireOwner(u){if(!owner(u))fail('Доступ только владельцу',403)}
+export default async function handler(req,res){
+ res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');
+ const path=new URL(req.url,'https://local').pathname;
+ try{
+  if(req.method==='POST' && req.headers['sec-fetch-site']==='cross-site')fail('Запрос отклонён',403);
+  const b=typeof req.body==='string'?JSON.parse(req.body):req.body||{};
+  if(path==='/api/bot'&&req.method==='POST'){
+   if(!process.env.BOT_WEBHOOK_SECRET||req.headers['x-telegram-bot-api-secret-token']!==process.env.BOT_WEBHOOK_SECRET)fail('Нет доступа',403);
+   const m=b.message;if(m?.chat?.type==='private'&&m.text?.startsWith('/start')){
+    if(!process.env.BOT_TOKEN||!process.env.APP_URL)fail('Бот ещё не настроен',503);
+    const r=await fetch('https://api.telegram.org/bot'+process.env.BOT_TOKEN+'/sendMessage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:m.chat.id,text:'Налоги — накладные и расчёты с магазинами. Ваш Telegram ID: '+m.from.id+'\nПередайте его владельцу для подключения магазина. В кабинете можно загрузить накладную, указать товары и увидеть сумму оплаты.',reply_markup:{inline_keyboard:[[{text:'Открыть личный кабинет',url:process.env.APP_URL+'/#login'}]]}})});if(!r.ok)fail('Не удалось ответить в Telegram',502);
+   }return res.json({ok:true});
+  }
+  if(path==='/api/config')return res.json({clientId:process.env.TELEGRAM_CLIENT_ID||null,botUsername:process.env.BOT_USERNAME||null,ready:!!(process.env.DATABASE_URL&&process.env.SESSION_SECRET&&process.env.TELEGRAM_CLIENT_ID&&process.env.OWNER_TELEGRAM_ID)});
+  if(path==='/api/nonce'){
+   if(!process.env.SESSION_SECRET||!process.env.TELEGRAM_CLIENT_ID)fail('Вход через Telegram ещё не подключён',503);
+   const n=crypto.randomBytes(24).toString('hex');res.setHeader('Set-Cookie',`nalogi_nonce=${n}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=300`);return res.json({nonce:n});
+  }
+  if(path==='/api/login'&&req.method==='POST'){
+   if(!process.env.SESSION_SECRET||!process.env.OWNER_TELEGRAM_ID)fail('Авторизация ещё не настроена',503);
+   const {payload}=await jwtVerify(b.id_token,jwks,{issuer:'https://oauth.telegram.org',audience:process.env.TELEGRAM_CLIENT_ID});
+   if(!payload.nonce||payload.nonce!==cookie(req,'nalogi_nonce'))fail('Повторите вход',401);
+   if(!payload.id)fail('Telegram не передал ID аккаунта',401); const id=String(payload.id);const u={id,username:payload.preferred_username||'',name:payload.name||'Пользователь',exp:Date.now()+86400000};
+   const value=Buffer.from(JSON.stringify(u)).toString('base64url');res.setHeader('Set-Cookie',[`nalogi_session=${value}.${sign(value)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`,'nalogi_nonce=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0']);return res.json({ok:true});
+  }
+  if(path==='/api/logout'&&req.method==='POST'){res.setHeader('Set-Cookie','nalogi_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0');return res.json({ok:true})}
+  const u=session(req);if(!u)fail('Войдите через Telegram',401);
+  const p=await db();const me=(await p.query('SELECT * FROM sellers WHERE telegram_id=$1',[u.id])).rows[0];
+  if(!owner(u)&&!me)fail('Владелец ещё не добавил ваш магазин. Ваш Telegram ID: '+u.id,403);
+  if(path==='/api/state'){
+   const sellers=owner(u)?(await p.query('SELECT * FROM sellers ORDER BY name')).rows:[me];const ids=sellers.map(x=>x.id);
+   return res.json({user:{...u,owner:owner(u)},sellers,rates:(await p.query('SELECT * FROM rates WHERE seller_id=ANY($1::uuid[])',[ids])).rows,invoices:(await p.query('SELECT id,seller_id,number,created_at,total,paid,paid_at,creator_username,creator_id,items,file_name FROM invoices WHERE seller_id=ANY($1::uuid[]) ORDER BY created_at DESC',[ids])).rows,expenses:(await p.query("SELECT id,seller_id,kind,amount,to_char(spent_on,'YYYY-MM-DD') AS spent_on,note FROM expenses WHERE seller_id=ANY($1::uuid[]) ORDER BY spent_on DESC",[ids])).rows,paymentRequests:(await p.query('SELECT * FROM payment_requests WHERE seller_id=ANY($1::uuid[])',[ids])).rows,proofs:(await p.query('SELECT f.id,f.request_id,f.file_name,f.status,f.review_comment,f.created_at,f.reviewed_at FROM payment_proofs f JOIN payment_requests r ON r.id=f.request_id WHERE r.seller_id=ANY($1::uuid[]) ORDER BY f.created_at DESC',[ids])).rows,notifications:(await p.query('SELECT * FROM notifications WHERE recipient_id=$1 ORDER BY created_at DESC LIMIT 100',[u.id])).rows});
+  }
+  if(await handlePayments(req,res,{p,u,me,isOwner:owner(u),b,path}))return;
+  if(path==='/api/expenses'&&req.method==='POST'){
+   const sellerId=owner(u)?b.seller_id:me.id;
+   if(!['ad','tax','other'].includes(b.kind)||!Number.isSafeInteger(b.amount)||b.amount<1||b.amount>10000000000||!/^\d{4}-\d{2}-\d{2}$/.test(b.spent_on))fail('Проверьте дату, вид и сумму расхода');
+   await p.query('INSERT INTO expenses(id,seller_id,kind,amount,spent_on,note,creator_id,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(seller_id,request_id) DO NOTHING',[crypto.randomUUID(),sellerId,b.kind,b.amount,b.spent_on,text(b.note),u.id,text(b.request_id)]);return res.json({ok:true});
+  }
+  if(path==='/api/sellers'&&req.method==='POST'){requireOwner(u);if(!/^\d{4,20}$/.test(b.telegram_id))fail('Нужен числовой Telegram ID продавца');await p.query('INSERT INTO sellers(id,name,telegram_id,username) VALUES($1,$2,$3,$4)',[crypto.randomUUID(),text(b.name),b.telegram_id,String(b.username||'').slice(0,80)]);return res.json({ok:true})}
+  if(path==='/api/rates'&&req.method==='POST'){
+   requireOwner(u);charge(b.mode,b.rate,1,0);
+   if(b.id){const r=await p.query('UPDATE rates SET name=$1,mode=$2,rate=$3 WHERE id=$4 RETURNING id',[text(b.name),b.mode,b.rate,b.id]);if(!r.rowCount)fail('Категория не найдена',404)}
+   else await p.query('INSERT INTO rates(id,seller_id,name,mode,rate) VALUES($1,$2,$3,$4,$5)',[crypto.randomUUID(),b.seller_id,text(b.name),b.mode,b.rate]);return res.json({ok:true});
+  }
+  if(path==='/api/invoices'&&req.method==='POST'){
+   const sellerId=owner(u)?b.seller_id:me.id;if(!Array.isArray(b.items)||!b.items.length||b.items.length>100)fail('Добавьте от 1 до 100 товаров');
+   const client=await p.connect();try{await client.query('BEGIN');const rates=(await client.query('SELECT * FROM rates WHERE seller_id=$1 FOR SHARE',[sellerId])).rows;
+   let total=0;const items=b.items.map(item=>{const rate=rates.find(x=>x.id===item.rate_id);if(!rate)fail('Категория не принадлежит магазину');const amount=charge(rate.mode,Number(rate.rate),item.quantity,item.price);total+=amount;return {name:text(item.name),quantity:item.quantity,price:item.price,category:rate.name,mode:rate.mode,rate:Number(rate.rate),amount}});
+   if(!Number.isSafeInteger(total))fail('Сумма слишком велика');let data=null,fileName=null,fileType=null;
+   if(b.file){if(!['application/pdf','image/jpeg','image/png'].includes(b.file.type))fail('Допустимы PDF, JPG и PNG');data=Buffer.from(b.file.data,'base64');if(data.length>2*1024*1024)fail('Файл должен быть до 2 МБ');if(!(data.subarray(0,5).toString()==='%PDF-'||data.subarray(0,3).equals(Buffer.from([255,216,255]))||data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))))fail('Формат файла не распознан');fileName=text(b.file.name,200);fileType=b.file.type;}
+   await client.query('INSERT INTO invoices(id,seller_id,number,total,items,file_name,file_type,file_data,request_id,creator_username,creator_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(seller_id,request_id) DO NOTHING',[crypto.randomUUID(),sellerId,text(b.number),total,JSON.stringify(items),fileName,fileType,data,text(b.request_id),u.username||null,u.id]);await client.query('COMMIT');return res.json({ok:true});}catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}
+  }
+  if(path==='/api/payment')fail('Подтвердите оплату после проверки скриншота',409);
+  if(path.startsWith('/api/file/')){const id=path.split('/').pop();const f=(await p.query('SELECT * FROM invoices WHERE id=$1',[id])).rows[0];if(!f||(!owner(u)&&f.seller_id!==me.id))fail('Нет доступа',403);if(!f.file_data)fail('Нет файла',404);res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(f.file_name)}`);return res.send(f.file_data)}
+  fail('Не найдено',404);
+ }catch(e){if(e.code==='23505')return res.status(409).json({error:'Этот Telegram ID уже добавлен'});const status=e.status||400;return res.status(status).json({error:e.status?e.message:'Не удалось выполнить запрос. Проверьте данные и подключение сервиса.'})}
+}
