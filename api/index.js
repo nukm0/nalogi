@@ -1,3 +1,5 @@
+import {verifyMiniApp} from '../lib/telegram.js';
+import {createLocalPool} from '../lib/local-db.js';
 import {handlePayments} from '../lib/payments.js';
 import crypto from 'node:crypto';
 import pg from 'pg';
@@ -6,10 +8,10 @@ import {charge} from '../lib/rules.js';
 const jwks=createRemoteJWKSet(new URL('https://oauth.telegram.org/.well-known/jwks.json'));
 let pool,ready;
 async function db(){
- if(!process.env.DATABASE_URL) throw Object.assign(Error('Хранилище ещё не подключено'),{status:503});
- pool ||= new pg.Pool({connectionString:process.env.DATABASE_URL,max:3});
+ if(!process.env.DATABASE_URL&&!process.env.LOCAL_DATABASE_URL) throw Object.assign(Error('Хранилище ещё не подключено'),{status:503});
+ pool ||= process.env.LOCAL_DATABASE_URL?createLocalPool():new pg.Pool({connectionString:process.env.DATABASE_URL,max:3});
  ready ||= pool.query(`CREATE TABLE IF NOT EXISTS sellers(id uuid PRIMARY KEY, name text NOT NULL, telegram_id text UNIQUE NOT NULL, username text DEFAULT ''); CREATE TABLE IF NOT EXISTS rates(id uuid PRIMARY KEY,seller_id uuid REFERENCES sellers(id),name text NOT NULL,mode text NOT NULL,rate bigint NOT NULL); CREATE TABLE IF NOT EXISTS invoices(id uuid PRIMARY KEY,seller_id uuid REFERENCES sellers(id),number text NOT NULL,created_at timestamptz DEFAULT now(),total bigint NOT NULL,paid boolean DEFAULT false,items jsonb NOT NULL,file_name text,file_type text,file_data bytea,request_id text NOT NULL,UNIQUE(seller_id,request_id)); ALTER TABLE invoices ADD COLUMN IF NOT EXISTS creator_username text; ALTER TABLE invoices ADD COLUMN IF NOT EXISTS creator_id text; ALTER TABLE invoices ADD COLUMN IF NOT EXISTS paid_at timestamptz; CREATE TABLE IF NOT EXISTS expenses(id uuid PRIMARY KEY,seller_id uuid NOT NULL REFERENCES sellers(id),kind text NOT NULL CHECK(kind IN ('ad','tax','other')),amount bigint NOT NULL CHECK(amount>0),spent_on date NOT NULL,note text NOT NULL,creator_id text NOT NULL,request_id text NOT NULL,UNIQUE(seller_id,request_id)); CREATE TABLE IF NOT EXISTS payment_requests(id uuid PRIMARY KEY,invoice_id uuid UNIQUE NOT NULL REFERENCES invoices(id),seller_id uuid NOT NULL REFERENCES sellers(id),number text NOT NULL,name text NOT NULL,bank text NOT NULL,comment text NOT NULL,status text NOT NULL,created_at timestamptz DEFAULT now(),updated_at timestamptz DEFAULT now()); CREATE TABLE IF NOT EXISTS payment_proofs(id uuid PRIMARY KEY,request_id uuid NOT NULL REFERENCES payment_requests(id),data bytea NOT NULL,type text NOT NULL,file_name text NOT NULL,status text NOT NULL,review_comment text,reviewer_id text,created_at timestamptz DEFAULT now(),reviewed_at timestamptz); CREATE TABLE IF NOT EXISTS notifications(id uuid PRIMARY KEY,recipient_id text NOT NULL,request_id uuid REFERENCES payment_requests(id),message text NOT NULL,proof_id uuid REFERENCES payment_proofs(id),seen boolean DEFAULT false,bot_sent boolean DEFAULT false,created_at timestamptz DEFAULT now());`);
- await ready;return pool;
+ try{await ready}catch(e){ready=undefined;throw e}return pool;
 }
 const sign=s=>crypto.createHmac('sha256',process.env.SESSION_SECRET).update(s).digest('base64url');
 function cookie(req,key){return (req.headers.cookie||'').split('; ').find(x=>x.startsWith(key+'='))?.slice(key.length+1)}
@@ -35,7 +37,17 @@ export default async function handler(req,res){
     const r=await fetch('https://api.telegram.org/bot'+process.env.BOT_TOKEN+'/sendMessage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:m.chat.id,text:'Налоги — накладные и расчёты с магазинами. Ваш Telegram ID: '+m.from.id+'\nПередайте его владельцу для подключения магазина. В кабинете можно загрузить накладную, указать товары и увидеть сумму оплаты.',reply_markup:{inline_keyboard:[[{text:'Открыть личный кабинет',url:process.env.APP_URL+'/#login'}]]}})});if(!r.ok)fail('Не удалось ответить в Telegram',502);
    }return res.json({ok:true});
   }
-  if(path==='/api/config')return res.json({clientId:process.env.TELEGRAM_CLIENT_ID||null,botUsername:process.env.BOT_USERNAME||null,ready:!!(process.env.DATABASE_URL&&process.env.SESSION_SECRET&&process.env.TELEGRAM_CLIENT_ID&&process.env.OWNER_TELEGRAM_ID)});
+  if(path==='/api/storage-health'&&req.method==='POST'){
+   const key=req.headers['x-nalogi-storage-check'],expected=process.env.LOCAL_DATABASE_SECRET;
+   if(!key||!expected||key.length!==expected.length||!crypto.timingSafeEqual(Buffer.from(key),Buffer.from(expected)))fail('Нет доступа',403);
+   const p=await db();const result=await p.query('SELECT current_database() AS name');return res.json({ok:result.rows[0]?.name==='nalogi',storage:'local-pc'});
+  }
+  if(path==='/api/login-mini'&&req.method==='POST'){
+   if(!process.env.BOT_TOKEN||!process.env.SESSION_SECRET||!process.env.OWNER_TELEGRAM_ID)fail('Telegram ещё не подключён',503);
+   let user;try{user=verifyMiniApp(b.initData,process.env.BOT_TOKEN)}catch{fail('Откройте кабинет заново через бота',401)}
+   const value=Buffer.from(JSON.stringify({...user,exp:Date.now()+86400000})).toString('base64url');res.setHeader('Set-Cookie',`nalogi_session=${value}.${sign(value)}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400`);return res.json({ok:true});
+  }
+  if(path==='/api/config')return res.json({clientId:process.env.TELEGRAM_CLIENT_ID||null,botUsername:process.env.BOT_USERNAME||null,ready:!!((process.env.DATABASE_URL||process.env.LOCAL_DATABASE_URL)&&process.env.SESSION_SECRET&&process.env.TELEGRAM_CLIENT_ID&&process.env.OWNER_TELEGRAM_ID)});
   if(path==='/api/nonce'){
    if(!process.env.SESSION_SECRET||!process.env.TELEGRAM_CLIENT_ID)fail('Вход через Telegram ещё не подключён',503);
    const n=crypto.randomBytes(24).toString('hex');res.setHeader('Set-Cookie',`nalogi_nonce=${n}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=300`);return res.json({nonce:n});
@@ -73,7 +85,7 @@ export default async function handler(req,res){
    let total=0;const items=b.items.map(item=>{const rate=rates.find(x=>x.id===item.rate_id);if(!rate)fail('Категория не принадлежит магазину');const amount=charge(rate.mode,Number(rate.rate),item.quantity,item.price);total+=amount;return {name:text(item.name),quantity:item.quantity,price:item.price,category:rate.name,mode:rate.mode,rate:Number(rate.rate),amount}});
    if(!Number.isSafeInteger(total))fail('Сумма слишком велика');let data=null,fileName=null,fileType=null;
    if(b.file){if(!['application/pdf','image/jpeg','image/png'].includes(b.file.type))fail('Допустимы PDF, JPG и PNG');data=Buffer.from(b.file.data,'base64');if(data.length>2*1024*1024)fail('Файл должен быть до 2 МБ');if(!(data.subarray(0,5).toString()==='%PDF-'||data.subarray(0,3).equals(Buffer.from([255,216,255]))||data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))))fail('Формат файла не распознан');fileName=text(b.file.name,200);fileType=b.file.type;}
-   await client.query('INSERT INTO invoices(id,seller_id,number,total,items,file_name,file_type,file_data,request_id,creator_username,creator_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(seller_id,request_id) DO NOTHING',[crypto.randomUUID(),sellerId,text(b.number),total,JSON.stringify(items),fileName,fileType,data,text(b.request_id),u.username||null,u.id]);await client.query('COMMIT');return res.json({ok:true});}catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}
+   await client.query('INSERT INTO invoices(id,seller_id,number,total,items,file_name,file_type,file_data,request_id,creator_username,creator_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT(seller_id,request_id) DO NOTHING',[crypto.randomUUID(),sellerId,text(b.number),total,JSON.stringify(items),fileName,fileType,data,text(b.request_id),u.username||null,u.id]);await client.query('COMMIT');return res.json({ok:true});}catch(e){await client.query('ROLLBACK');throw e}finally{await client.release()}
   }
   if(path==='/api/payment')fail('Подтвердите оплату после проверки скриншота',409);
   if(path.startsWith('/api/file/')){const id=path.split('/').pop();const f=(await p.query('SELECT * FROM invoices WHERE id=$1',[id])).rows[0];if(!f||(!owner(u)&&f.seller_id!==me.id))fail('Нет доступа',403);if(!f.file_data)fail('Нет файла',404);res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Disposition',`attachment; filename*=UTF-8''${encodeURIComponent(f.file_name)}`);return res.send(f.file_data)}
