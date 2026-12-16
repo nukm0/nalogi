@@ -1,0 +1,2 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {userError} from '../lib/errors.js';
+test('technical and network errors are shown in Russian',()=>{for(const message of ["Cannot access 'details' before initialization",'Failed to fetch','Unexpected token < in JSON','unknown failure']){const translated=userError(Error(message));assert.match(translated,/[А-Яа-я]/);assert.doesNotMatch(translated,/Cannot access|Failed to fetch|Unexpected token|unknown failure/)}assert.equal(userError(Error('Укажите причину отклонения')),'Укажите причину отклонения')});

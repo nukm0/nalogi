@@ -1,3 +1,4 @@
+import {userError} from '../lib/errors.js';
 import {handleAds,runScheduled} from '../lib/ads.js';
 import {handleFeatures,canAccessShop} from '../lib/features.js';
 import {verifyMiniApp} from '../lib/telegram.js';
@@ -95,5 +96,5 @@ export default async function handler(req,res){
   if(path==='/api/payment')fail('Подтвердите оплату после проверки скриншота',409);
   if(path.startsWith('/api/file/')){const id=path.split('/').pop();const f=(await p.query('SELECT * FROM invoices WHERE id=$1',[id])).rows[0];if(!f||(!owner(u)&&f.seller_id!==me.id))fail('Нет доступа',403);if(!f.file_data)fail('Нет файла',404);res.setHeader('Content-Type',f.file_type||'application/octet-stream');res.setHeader('Content-Disposition',`inline; filename*=UTF-8''${encodeURIComponent(f.file_name)}`);return res.send(f.file_data)}
   fail('Не найдено',404);
- }catch(e){if(e.code==='23505')return res.status(409).json({error:'Этот Telegram ID уже добавлен'});const status=e.status||400;return res.status(status).json({code:e.publicCode,error:e.status?e.message:'Не удалось выполнить запрос. Проверьте данные и подключение сервиса.'})}
+ }catch(e){if(e.code==='23505')return res.status(409).json({error:'Этот Telegram ID уже добавлен'});const status=e.status||400;return res.status(status).json({code:e.publicCode,error:e.status?userError(e):'Не удалось выполнить запрос. Проверьте данные и подключение сервиса.'})}
 }
