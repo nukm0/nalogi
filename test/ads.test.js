@@ -1,0 +1,3 @@
+import assert from 'node:assert/strict';import test from 'node:test';import {validateTariffs,dailyReminderKey,reminderHour,termEnd} from '../lib/ads-rules.js';
+test('advertising tariffs validate duration, money and duplicate terms',()=>{assert.equal(validateTariffs([{days:7,price:100000}])[0].days,7);for(const x of [[],[{days:0,price:1}],[{days:1,price:1.5}],[{days:1,price:1},{days:1,price:2}]])assert.throws(()=>validateTariffs(x))});
+test('reminders use Moscow day and term starts at confirmation instant',()=>{assert.equal(dailyReminderKey('shop','2026-12-15T22:00:00Z'),'daily:2026-12-16:shop');assert.equal(reminderHour('2026-12-16T07:00:00Z'),10);assert.equal(termEnd('2026-12-16T14:12:00Z',7),'2026-12-23T14:12:00.000Z')});
